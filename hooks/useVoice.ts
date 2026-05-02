@@ -58,6 +58,14 @@ export function useVoice() {
     utt.onerror = () => { uttRef.current = null; };
 
     uttRef.current = utt; // Must be set BEFORE speak() or Chrome may drop it
+
+    const speakAt = performance.now();
+    utt.onstart = () => {
+      console.log(
+        `[sportscast] tts-startup: ${Math.round(performance.now() - speakAt)}ms`
+      );
+    };
+
     window.speechSynthesis.speak(utt);
   }, []);
 

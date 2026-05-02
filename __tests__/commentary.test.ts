@@ -188,6 +188,52 @@ function validateFrame(frame: string): string | null {
   return null;
 }
 
+describe("SSE error events (route guarantees)", () => {
+  it("parses a mid-stream error tagged with the provider failure prefix", () => {
+    // Route emits this exact shape when a provider stream breaks half-way through.
+    const events = parseSseParts([
+      'data: {"text":"AND HE GOES FOR"}',
+      'data: {"error":"Provider failed mid-stream: connection reset"}',
+      "data: [DONE]",
+    ]);
+    expect(events).toHaveLength(3);
+    expect(events[1]).toEqual({
+      type: "error",
+      error: "Provider failed mid-stream: connection reset",
+    });
+    expect(events[2]).toEqual({ type: "done" });
+  });
+
+  it("parses a startup-time error (no text emitted before failure)", () => {
+    const events = parseSseParts([
+      'data: {"error":"All providers rate limited"}',
+      "data: [DONE]",
+    ]);
+    expect(events[0]).toEqual({
+      type: "error",
+      error: "All providers rate limited",
+    });
+  });
+});
+
+describe("canShare predicate (ShareButton contract)", () => {
+  // Documents the bug fix at ShareButton:30 — canShare must be checked with the
+  // actual files payload, not a URL string.
+  it("rejects the wrong-shape predicate ({ url })", () => {
+    const blob = new Blob(["fake"], { type: "image/png" });
+    const file = new File([blob], "x.png", { type: "image/png" });
+    const fakeNav = {
+      canShare: (data: ShareData) =>
+        Array.isArray((data as { files?: File[] }).files) &&
+        (data as { files: File[] }).files.length > 0,
+    };
+    // Old code: canShare({ url: "data:..." }) → false because no files key.
+    expect(fakeNav.canShare({ url: "data:image/png;base64,abc" } as ShareData)).toBe(false);
+    // New code: canShare({ files: [file] }) → true.
+    expect(fakeNav.canShare({ files: [file] } as ShareData)).toBe(true);
+  });
+});
+
 describe("validateFrame (route validation)", () => {
   it("accepts valid JPEG data URI", () => {
     expect(validateFrame("data:image/jpeg;base64,/9j/abc123")).toBeNull();

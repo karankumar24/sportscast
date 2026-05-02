@@ -31,7 +31,7 @@ export default function Home() {
     return () => clearInterval(id);
   }, []);
 
-  const { isCapturing, error: captureError, startCapture, stopCapture, getFrame } =
+  const { isCapturing, error: captureError, startCapture, stopCapture, getFrame, waitForFrame } =
     useScreenCapture();
   const { commentate, currentText, isStreaming, error: commentaryError, reset } =
     useCommentary(clientKey);
@@ -113,15 +113,30 @@ export default function Home() {
     setHasKey(false);
   }, [stopCapture, stopVoice, reset]);
 
-  // Fix #3: isStartingRef prevents double-click; isStarting disables the button
+  // isStartingRef prevents double-click; isStarting disables the button.
+  // First commentary fires as soon as a decodable frame is ready (within ~2s),
+  // not after the full 12s interval.
   const handleStart = useCallback(async () => {
     if (isStartingRef.current) return;
     isStartingRef.current = true;
     setIsStarting(true);
 
     try {
+      console.time("[sportscast] capture-to-first-frame");
       const ok = await startCapture();
       if (!ok) return;
+
+      // Wait for the first decodable frame, then commentate immediately.
+      const ready = await waitForFrame(2000);
+      console.timeEnd("[sportscast] capture-to-first-frame");
+      if (ready) {
+        const first = getFrameRef.current();
+        if (first) {
+          console.time("[sportscast] first-commentary-text");
+          commentateRef.current(first);
+        }
+      }
+
       intervalRef.current = setInterval(() => {
         const f = getFrameRef.current();
         if (f) commentateRef.current(f);
@@ -130,7 +145,7 @@ export default function Home() {
       isStartingRef.current = false;
       setIsStarting(false);
     }
-  }, [startCapture]);
+  }, [startCapture, waitForFrame]);
 
   const handleStop = useCallback(() => {
     if (intervalRef.current) clearInterval(intervalRef.current);
@@ -284,7 +299,11 @@ export default function Home() {
                   <span>Voice {voiceOn ? "On" : "Off"}</span>
                 </button>
 
-                <ShareButton targetId="share-card" disabled={!currentText} />
+                <ShareButton
+                  getFrame={getFrame}
+                  commentary={currentText}
+                  disabled={!currentText || !isCapturing}
+                />
               </div>
             </motion.div>
           )}

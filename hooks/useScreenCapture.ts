@@ -2,6 +2,16 @@
 
 import { useState, useRef, useCallback } from "react";
 
+interface FrameOptions {
+  /** Longest-edge cap in pixels. Default 1024. */
+  maxDim?: number;
+  /** JPEG quality 0..1. Default 0.6 — keeps dense screenshots under the 512KB API cap. */
+  quality?: number;
+}
+
+const DEFAULT_MAX_DIM = 1024;
+const DEFAULT_QUALITY = 0.6;
+
 export function useScreenCapture() {
   const [isCapturing, setIsCapturing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -23,7 +33,6 @@ export function useScreenCapture() {
   stopRef.current = stopCapture;
 
   const startCapture = useCallback(async (): Promise<boolean> => {
-    // Fix #5: track acquired stream outside try so catch can stop its tracks on failure
     let acquiredStream: MediaStream | null = null;
 
     try {
@@ -55,8 +64,9 @@ export function useScreenCapture() {
       }
 
       const canvas = document.createElement("canvas");
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
+      // Sized lazily on first getFrame() call so we don't pre-allocate full-res memory.
+      canvas.width = 1;
+      canvas.height = 1;
 
       streamRef.current = stream;
       videoRef.current = video;
@@ -67,36 +77,75 @@ export function useScreenCapture() {
       setIsCapturing(true);
       return true;
     } catch (err) {
-      // Fix #5: stop any acquired tracks so they don't leak
       acquiredStream?.getTracks().forEach((t) => t.stop());
 
       if (err instanceof DOMException && err.name === "NotAllowedError") {
-        return false; // User cancelled picker — no error shown
+        return false;
       }
       setError(err instanceof Error ? err.message : "Screen capture failed");
       return false;
     }
   }, []);
 
-  const getFrame = useCallback((): string | null => {
-    const video = videoRef.current;
-    const canvas = canvasRef.current;
+  /**
+   * Capture one frame as a JPEG data URI, resized to fit within maxDim
+   * on its longest edge. Returns null if the video is not yet decodable.
+   */
+  const getFrame = useCallback(
+    (opts: FrameOptions = {}): string | null => {
+      const video = videoRef.current;
+      const canvas = canvasRef.current;
 
-    if (!video || !canvas) return null;
-    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return null;
-    if (video.videoWidth === 0) return null;
+      if (!video || !canvas) return null;
+      if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return null;
+      if (video.videoWidth === 0 || video.videoHeight === 0) return null;
 
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return null;
+      const maxDim = opts.maxDim ?? DEFAULT_MAX_DIM;
+      const quality = opts.quality ?? DEFAULT_QUALITY;
 
-    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-    }
+      const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
+      const w = Math.max(1, Math.round(video.videoWidth * scale));
+      const h = Math.max(1, Math.round(video.videoHeight * scale));
 
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    return canvas.toDataURL("image/jpeg", 0.8);
-  }, []);
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
 
-  return { isCapturing, error, startCapture, stopCapture, getFrame };
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+
+      ctx.drawImage(video, 0, 0, w, h);
+      return canvas.toDataURL("image/jpeg", quality);
+    },
+    []
+  );
+
+  /**
+   * Wait for the video to have a decodable first frame, up to timeoutMs.
+   * Returns true once a frame can be captured, false on timeout.
+   */
+  const waitForFrame = useCallback(
+    async (timeoutMs = 2000): Promise<boolean> => {
+      const start = performance.now();
+      while (performance.now() - start < timeoutMs) {
+        const v = videoRef.current;
+        if (
+          v &&
+          v.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+          v.videoWidth > 0 &&
+          v.videoHeight > 0
+        ) {
+          return true;
+        }
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => resolve())
+        );
+      }
+      return false;
+    },
+    []
+  );
+
+  return { isCapturing, error, startCapture, stopCapture, getFrame, waitForFrame };
 }

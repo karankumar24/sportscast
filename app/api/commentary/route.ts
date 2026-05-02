@@ -68,7 +68,19 @@ function buildProviderChain(clientApiKey?: string): Provider[] {
     });
   }
 
-  // 4. OpenRouter — free tier (openrouter.ai/keys)
+  // 4. Groq Llama 4 Scout vision — fast LPU inference, 30 RPM / 1000 RPD free.
+  //    Model is "preview" upstream; override via GROQ_MODEL when Groq renames it.
+  //    Get key: console.groq.com → API Keys.
+  if (process.env.GROQ_API_KEY) {
+    chain.push({
+      name: "groq",
+      baseURL: "https://api.groq.com/openai/v1",
+      apiKey: process.env.GROQ_API_KEY,
+      model: process.env.GROQ_MODEL ?? "meta-llama/llama-4-scout-17b-16e-instruct",
+    });
+  }
+
+  // 5. OpenRouter — free tier (openrouter.ai/keys)
   if (process.env.OPENROUTER_API_KEY) {
     chain.push({
       name: "openrouter",
@@ -78,7 +90,7 @@ function buildProviderChain(clientApiKey?: string): Provider[] {
     });
   }
 
-  // 4. Client-provided key (user pasted their own OpenRouter key in UI)
+  // 6. Client-provided key (user pasted their own OpenRouter key in UI)
   if (clientApiKey) {
     chain.push({
       name: "client-openrouter",
@@ -192,16 +204,23 @@ export async function POST(req: Request) {
     const encoder = new TextEncoder();
     const readable = new ReadableStream({
       async start(controller) {
+        let producedAnyText = false;
         try {
           for await (const chunk of stream!) {
             const text = chunk.choices[0]?.delta?.content ?? "";
             if (text) {
+              producedAnyText = true;
               controller.enqueue(encoder.encode(`data: ${JSON.stringify({ text })}\n\n`));
             }
           }
         } catch (err) {
           if ((err as Error).name !== "AbortError") {
-            const msg = err instanceof Error ? err.message : "Stream error";
+            const raw = err instanceof Error ? err.message : "Stream error";
+            // Tag mid-stream failures so the client can distinguish "never started"
+            // from "broke half-way through" instead of seeing partial junk.
+            const msg = producedAnyText
+              ? `Provider failed mid-stream: ${raw}`
+              : raw;
             console.error("[commentary] stream error:", msg);
             controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: msg })}\n\n`));
           }

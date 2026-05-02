@@ -75,6 +75,10 @@ export function useCommentary(clientKey: string) {
             if (event.type === "done") { isDone = true; break; }
             if (event.type === "error") throw new Error(event.error);
             if (event.type === "text") {
+              if (!fullText) {
+                // First token — closes the timer started in handleStart.
+                console.timeEnd("[sportscast] first-commentary-text");
+              }
               fullText += event.text;
               setCurrentText(fullText);
             }
