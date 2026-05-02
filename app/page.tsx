@@ -8,91 +8,171 @@ import { ShareButton } from "@/components/ShareButton";
 import { Button } from "@/components/ui/button";
 import { useScreenCapture } from "@/hooks/useScreenCapture";
 import { useCommentary } from "@/hooks/useCommentary";
+import { useVoice } from "@/hooks/useVoice";
 
-const FRAME_INTERVAL_MS = 5000;
+const FRAME_INTERVAL_MS = 12000;
 
 export default function Home() {
-  const [apiKey, setApiKey] = useState<string>("");
+  const [clientKey, setClientKey] = useState<string>("");
+  // Fix #2: hasKey starts false, resolved from /api/config (server env source of truth)
   const [hasKey, setHasKey] = useState(false);
+  const [keyLoading, setKeyLoading] = useState(true);
+  const [voiceOn, setVoiceOn] = useState(true);
+  // Fix #3: isStarting prevents double-click spawning multiple capture loops
+  const [isStarting, setIsStarting] = useState(false);
+  const isStartingRef = useRef(false);
 
-  const {
-    isCapturing,
-    error: captureError,
-    startCapture,
-    stopCapture,
-    getFrame,
-  } = useScreenCapture();
-
-  const {
-    commentate,
-    currentText,
-    isStreaming,
-    error: commentaryError,
-    reset,
-  } = useCommentary(apiKey);
-
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  // Load saved key on mount
+  const [displayTime, setDisplayTime] = useState<string | null>(null);
   useEffect(() => {
-    const saved = localStorage.getItem("sportscast_api_key");
-    if (saved) {
-      setApiKey(saved);
-      setHasKey(true);
-    }
+    const fmt = () =>
+      new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    setDisplayTime(fmt());
+    const id = setInterval(() => setDisplayTime(fmt()), 60_000);
+    return () => clearInterval(id);
   }, []);
 
+  const { isCapturing, error: captureError, startCapture, stopCapture, getFrame } =
+    useScreenCapture();
+  const { commentate, currentText, isStreaming, error: commentaryError, reset } =
+    useCommentary(clientKey);
+  const { speak, stop: stopVoice, setEnabled: setVoiceEnabled } = useVoice();
+
+  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const commentateRef = useRef(commentate);
+  const getFrameRef = useRef(getFrame);
+  const prevStreamingRef = useRef(false);
+
+  useEffect(() => { commentateRef.current = commentate; }, [commentate]);
+  useEffect(() => { getFrameRef.current = getFrame; }, [getFrame]);
+
+  // Fix #2: derive hasKey from /api/config instead of manually-set NEXT_PUBLIC var
+  useEffect(() => {
+    fetch("/api/config")
+      .then((r) => r.json())
+      .then(({ hasServerKey }: { hasServerKey: boolean }) => {
+        if (hasServerKey) {
+          setHasKey(true);
+        } else {
+          const saved = localStorage.getItem("sportscast_api_key");
+          if (saved) {
+            setClientKey(saved);
+            setHasKey(true);
+          }
+        }
+      })
+      .catch(() => {
+        // Fallback: try localStorage
+        const saved = localStorage.getItem("sportscast_api_key");
+        if (saved) {
+          setClientKey(saved);
+          setHasKey(true);
+        }
+      })
+      .finally(() => setKeyLoading(false));
+  }, []);
+
+  // Speak when a commentary burst finishes streaming
+  useEffect(() => {
+    const wasStreaming = prevStreamingRef.current;
+    prevStreamingRef.current = isStreaming;
+    if (wasStreaming && !isStreaming && currentText) {
+      speak(currentText);
+    }
+  }, [isStreaming, currentText, speak]);
+
+  useEffect(() => {
+    setVoiceEnabled(voiceOn);
+  }, [voiceOn, setVoiceEnabled]);
+
+  // Fix #4: native "Stop sharing" leaves interval alive — clear it when isCapturing → false
+  useEffect(() => {
+    if (!isCapturing) {
+      if (intervalRef.current) {
+        clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
+      // Ensure voice + state are cleaned up for the native-stop path
+      stopVoice();
+      reset();
+    }
+  }, [isCapturing, stopVoice, reset]);
+
   const handleKeySet = useCallback((key: string) => {
-    setApiKey(key);
+    setClientKey(key);
     setHasKey(true);
   }, []);
 
   const handleChangeKey = useCallback(() => {
-    stopCapture();
-    reset();
     if (intervalRef.current) clearInterval(intervalRef.current);
     intervalRef.current = null;
+    stopCapture();
+    stopVoice();
+    reset();
     localStorage.removeItem("sportscast_api_key");
-    setApiKey("");
+    setClientKey("");
     setHasKey(false);
-  }, [stopCapture, reset]);
+  }, [stopCapture, stopVoice, reset]);
 
+  // Fix #3: isStartingRef prevents double-click; isStarting disables the button
   const handleStart = useCallback(async () => {
-    const ok = await startCapture();
-    if (!ok) return;
-    intervalRef.current = setInterval(() => {
-      const frame = getFrame();
-      if (frame) commentate(frame);
-    }, FRAME_INTERVAL_MS);
-  }, [startCapture, getFrame, commentate]);
+    if (isStartingRef.current) return;
+    isStartingRef.current = true;
+    setIsStarting(true);
+
+    try {
+      const ok = await startCapture();
+      if (!ok) return;
+      intervalRef.current = setInterval(() => {
+        const f = getFrameRef.current();
+        if (f) commentateRef.current(f);
+      }, FRAME_INTERVAL_MS);
+    } finally {
+      isStartingRef.current = false;
+      setIsStarting(false);
+    }
+  }, [startCapture]);
 
   const handleStop = useCallback(() => {
     if (intervalRef.current) clearInterval(intervalRef.current);
     intervalRef.current = null;
     stopCapture();
+    stopVoice();
     reset();
-  }, [stopCapture, reset]);
+  }, [stopCapture, stopVoice, reset]);
 
-  // Cleanup on unmount
+  // Fix #5: full cleanup on unmount — stop tracks, abort fetches, cancel voice
   useEffect(() => {
     return () => {
       if (intervalRef.current) clearInterval(intervalRef.current);
+      stopCapture();
+      reset();
+      stopVoice();
     };
-  }, []);
+  }, [stopCapture, reset, stopVoice]);
 
   const error = captureError ?? commentaryError;
 
+  // Loading skeleton while we check server key
+  if (keyLoading) {
+    return (
+      <main className="min-h-screen bg-zinc-950 flex items-center justify-center">
+        <div className="w-2 h-2 rounded-full bg-red-600 animate-pulse" />
+      </main>
+    );
+  }
+
   return (
     <main className="min-h-screen bg-zinc-950 text-white flex flex-col">
-      {/* Header */}
       <header className="flex items-center justify-between px-8 py-5 border-b border-zinc-900">
         <div className="flex items-center gap-3">
           <div className="w-2 h-2 rounded-full bg-red-600" />
-          <span className="font-black text-xl tracking-widest uppercase">
-            Sportscast
-          </span>
+          <span className="font-black text-xl tracking-widest uppercase">Sportscast</span>
         </div>
-        {hasKey && (
+        {hasKey && !clientKey && (
+          // Server key — no "change key" needed
+          null
+        )}
+        {hasKey && clientKey && (
           <button
             onClick={handleChangeKey}
             className="text-xs text-zinc-600 hover:text-zinc-400 transition-colors"
@@ -102,7 +182,6 @@ export default function Home() {
         )}
       </header>
 
-      {/* Main */}
       <div className="flex-1 flex flex-col items-center justify-center px-8 py-12">
         <AnimatePresence mode="wait">
           {!hasKey ? (
@@ -132,10 +211,9 @@ export default function Home() {
               animate={{ opacity: 1 }}
               className="w-full max-w-3xl flex flex-col gap-8"
             >
-              {/* Live indicator */}
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-3">
                 <div
-                  className={`w-2 h-2 rounded-full transition-colors ${
+                  className={`w-2 h-2 rounded-full transition-colors duration-300 ${
                     isCapturing ? "bg-red-500 animate-pulse" : "bg-zinc-700"
                   }`}
                 />
@@ -143,40 +221,28 @@ export default function Home() {
                   {isCapturing ? "Live" : "Off Air"}
                 </span>
                 {isStreaming && (
-                  <span className="ml-2 text-xs font-mono text-red-400 animate-pulse">
-                    Commentating...
+                  <span className="text-xs font-mono text-red-400 animate-pulse">
+                    · Commentating
                   </span>
                 )}
               </div>
 
-              {/* Commentary card — share target */}
               <div
                 id="share-card"
                 className="bg-zinc-900 rounded-xl p-8 border border-zinc-800 min-h-[200px] flex flex-col justify-between gap-6"
               >
-                <CommentaryOverlay
-                  text={currentText}
-                  isStreaming={isStreaming}
-                />
+                <CommentaryOverlay text={currentText} isStreaming={isStreaming} />
                 <div className="flex items-center justify-between pt-4 border-t border-zinc-800">
                   <div className="flex items-center gap-2">
                     <div className="bg-red-600 text-white text-xs font-black px-2 py-0.5 rounded">
                       LIVE
                     </div>
-                    <span className="text-zinc-600 text-xs font-mono">
-                      sportscast.app
-                    </span>
+                    <span className="text-zinc-600 text-xs font-mono">sportscast.app</span>
                   </div>
-                  <span className="text-zinc-700 text-xs font-mono">
-                    {new Date().toLocaleTimeString([], {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    })}
-                  </span>
+                  <span className="text-zinc-700 text-xs font-mono">{displayTime ?? ""}</span>
                 </div>
               </div>
 
-              {/* Error */}
               {error && (
                 <motion.p
                   initial={{ opacity: 0 }}
@@ -187,14 +253,14 @@ export default function Home() {
                 </motion.p>
               )}
 
-              {/* Controls */}
-              <div className="flex gap-3">
+              <div className="flex gap-3 items-center flex-wrap">
                 {!isCapturing ? (
                   <Button
                     onClick={handleStart}
-                    className="bg-red-600 hover:bg-red-500 text-white font-bold px-8"
+                    disabled={isStarting}
+                    className="bg-red-600 hover:bg-red-500 text-white font-bold px-8 disabled:opacity-50"
                   >
-                    Go Live
+                    {isStarting ? "Starting..." : "Go Live"}
                   </Button>
                 ) : (
                   <Button
@@ -205,10 +271,20 @@ export default function Home() {
                     End Broadcast
                   </Button>
                 )}
-                <ShareButton
-                  targetId="share-card"
-                  disabled={!currentText}
-                />
+
+                <button
+                  onClick={() => setVoiceOn((v) => !v)}
+                  className={`flex items-center gap-2 px-4 py-2 rounded-lg border text-sm font-medium transition-colors ${
+                    voiceOn
+                      ? "border-zinc-600 text-white bg-zinc-800 hover:bg-zinc-700"
+                      : "border-zinc-800 text-zinc-600 hover:text-zinc-400"
+                  }`}
+                >
+                  <span>{voiceOn ? "🔊" : "🔇"}</span>
+                  <span>Voice {voiceOn ? "On" : "Off"}</span>
+                </button>
+
+                <ShareButton targetId="share-card" disabled={!currentText} />
               </div>
             </motion.div>
           )}

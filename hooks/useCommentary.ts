@@ -1,27 +1,29 @@
 "use client";
 
 import { useState, useRef, useCallback } from "react";
-import { createClient, resizeFrame } from "@/lib/openrouter";
-import {
-  buildMessagesWithFrame,
-  trimHistory,
-  type ChatMessage,
-} from "@/lib/commentary";
-import { BROADCAST_SYSTEM_PROMPT, BROADCAST_USER_PROMPT } from "@/lib/prompts";
+import { resizeFrame } from "@/lib/frame";
+import { parseSseParts, splitBuffer } from "@/lib/sse";
 
-export function useCommentary(apiKey: string) {
+export function useCommentary(clientKey: string) {
   const [isStreaming, setIsStreaming] = useState(false);
   const [currentText, setCurrentText] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  const historyRef = useRef<ChatMessage[]>([]);
+  const textHistoryRef = useRef<string[]>([]);
   const abortRef = useRef<AbortController | null>(null);
-  // Ref-based guard prevents stale closure issues with setInterval
   const isStreamingRef = useRef(false);
+  // Fix #7: monotonic ID prevents old finally() from clobbering a new request's state
+  const requestIdRef = useRef(0);
 
   const commentate = useCallback(
     async (frame: string) => {
-      if (!apiKey || isStreamingRef.current) return;
+      if (isStreamingRef.current) return;
+
+      // Fix #6: create AbortController BEFORE any async work so reset() can abort
+      // the resize phase too, not just the fetch
+      const ac = new AbortController();
+      abortRef.current = ac;
+      const requestId = ++requestIdRef.current;
 
       isStreamingRef.current = true;
       setIsStreaming(true);
@@ -30,57 +32,77 @@ export function useCommentary(apiKey: string) {
 
       try {
         const resized = await resizeFrame(frame);
-        const messages = buildMessagesWithFrame(
-          historyRef.current,
-          resized,
-          BROADCAST_USER_PROMPT
-        );
 
-        const client = createClient(apiKey);
-        abortRef.current = new AbortController();
+        // Fix #6: bail if reset() was called during resize
+        if (ac.signal.aborted) return;
 
-        const stream = await client.chat.completions.create(
-          {
-            model: "google/gemini-2.0-flash-exp:free",
-            messages: [
-              { role: "system", content: BROADCAST_SYSTEM_PROMPT },
-              ...messages,
-            ] as Parameters<typeof client.chat.completions.create>[0]["messages"],
-            max_tokens: 150,
-            stream: true,
-          },
-          { signal: abortRef.current.signal }
-        );
+        const response = await fetch("/api/commentary", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            frame: resized,
+            textHistory: textHistoryRef.current,
+            clientApiKey: clientKey || undefined,
+          }),
+          signal: ac.signal,
+        });
 
-        let fullText = "";
-        for await (const chunk of stream) {
-          const delta = chunk.choices[0]?.delta?.content ?? "";
-          fullText += delta;
-          setCurrentText(fullText);
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({}));
+          const msg = (body as { error?: string }).error ?? `API error ${response.status}`;
+          if (response.status === 429) {
+            console.warn("[commentary] rate limited, skipping turn");
+            return;
+          }
+          throw new Error(msg);
         }
 
-        // Append completed turn to history
-        const userMsg = messages[messages.length - 1];
-        historyRef.current = trimHistory([
-          ...historyRef.current,
-          userMsg,
-          { role: "assistant", content: fullText },
-        ]);
+        const reader = response.body!.getReader();
+        const decoder = new TextDecoder();
+        let fullText = "";
+        let buffer = "";
+        let isDone = false;
+
+        while (!isDone) {
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const { parts, remainder } = splitBuffer(buffer);
+          buffer = remainder;
+
+          for (const event of parseSseParts(parts)) {
+            if (event.type === "done") { isDone = true; break; }
+            if (event.type === "error") throw new Error(event.error);
+            if (event.type === "text") {
+              fullText += event.text;
+              setCurrentText(fullText);
+            }
+          }
+        }
+
+        if (fullText) {
+          textHistoryRef.current = [...textHistoryRef.current, fullText].slice(-6);
+        }
       } catch (err) {
         if ((err as Error).name !== "AbortError") {
           setError((err as Error).message ?? "Commentary failed");
         }
       } finally {
-        isStreamingRef.current = false;
-        setIsStreaming(false);
+        // Fix #7: only clear streaming state if we're still the current request
+        if (requestIdRef.current === requestId) {
+          isStreamingRef.current = false;
+          setIsStreaming(false);
+        }
       }
     },
-    [apiKey] // no isStreaming dep — guarded by ref
+    [clientKey]
   );
 
   const reset = useCallback(() => {
     abortRef.current?.abort();
-    historyRef.current = [];
+    abortRef.current = null;
+    textHistoryRef.current = [];
     isStreamingRef.current = false;
     setCurrentText("");
     setError(null);
