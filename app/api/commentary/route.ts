@@ -1,5 +1,11 @@
 import OpenAI from "openai";
 import { BROADCAST_SYSTEM_PROMPT, BROADCAST_USER_PROMPT } from "@/lib/prompts";
+import {
+  buildHistoryMessage,
+  pickStatusFromFailures,
+  type ProviderFailure,
+  type ProviderFailureStatus,
+} from "@/lib/commentary";
 
 export const runtime = "nodejs";
 
@@ -141,28 +147,35 @@ export async function POST(req: Request) {
       );
     }
 
-    const previousContext =
-      textHistory && textHistory.length > 0
-        ? `\n\nPrevious broadcast: "${textHistory.slice(-3).join(" | ")}"`
-        : "";
-
+    // Trust-boundary fix: BROADCAST_SYSTEM_PROMPT stays clean. Prior commentary
+    // (untrusted — could echo on-screen attacker text) is injected as a
+    // user-role <history> message, NOT concatenated into the system prompt.
+    // The system prompt declares <screen> and <history> as untrusted DATA.
     const messages: OpenAI.Chat.ChatCompletionMessageParam[] = [
-      { role: "system", content: BROADCAST_SYSTEM_PROMPT + previousContext },
-      {
-        role: "user",
-        content: [
-          { type: "image_url", image_url: { url: frame } },
-          { type: "text", text: BROADCAST_USER_PROMPT },
-        ],
-      },
+      { role: "system", content: BROADCAST_SYSTEM_PROMPT },
     ];
+    // buildHistoryMessage tolerates non-array input (returns null) and
+    // sanitizes / size-caps internally. Codex P2 #5.
+    const historyMsg = buildHistoryMessage(textHistory);
+    if (historyMsg) {
+      messages.push(historyMsg);
+    }
+    messages.push({
+      role: "user",
+      content: [
+        { type: "image_url", image_url: { url: frame } },
+        { type: "text", text: BROADCAST_USER_PROMPT },
+      ],
+    });
 
-    // Try each provider in chain; fall through to next on 429
+    // Try each provider in chain; fall through on ANY error (rate limit,
+    // auth, bad model, network glitch). Track failures so we can map the
+    // final response code accurately (no more 429-everything).
     const providerAC = new AbortController();
     req.signal.addEventListener("abort", () => providerAC.abort(), { once: true });
 
     let stream: Awaited<ReturnType<InstanceType<typeof OpenAI>["chat"]["completions"]["create"]>> | null = null;
-    let lastError = "";
+    const failures: ProviderFailure[] = [];
 
     for (const provider of chain) {
       try {
@@ -179,26 +192,31 @@ export async function POST(req: Request) {
             err.message?.toLowerCase().includes("abort"));
         if (isAbort) return new Response(null, { status: 499 });
 
-        if (err instanceof OpenAI.APIError && err.status === 429) {
-          console.warn(`[commentary] ${provider.name} rate limited — trying next provider`);
-          lastError = `${provider.name} rate limited`;
-          continue; // try next provider
+        if (err instanceof OpenAI.APIError) {
+          const status: ProviderFailureStatus = err.status ?? "unknown";
+          const reason = `[${status}] ${err.message}`;
+          console.error(`[commentary] ${provider.name} ${reason}`);
+          failures.push({ provider: provider.name, statusCode: status, reason });
+          continue;
         }
 
-        if (err instanceof OpenAI.APIError) {
-          console.error(`[commentary] ${provider.name} error: [${err.status}] ${err.message}`);
-          lastError = `${provider.name}: [${err.status}] ${err.message}`;
-          continue; // try next provider on any API error
-        }
-        throw err; // non-API errors (network, etc.) propagate immediately
+        // Non-APIError (network failure, DNS, JSON parse, etc.) — was
+        // previously fatal-to-chain. Now logged and skipped so the chain
+        // stays resilient to one bad provider's domain going dark.
+        const reason = (err as Error).message ?? String(err);
+        console.error(`[commentary] ${provider.name} non-API error:`, reason);
+        failures.push({ provider: provider.name, statusCode: "network", reason });
+        continue;
       }
     }
 
     if (!stream) {
-      return Response.json(
-        { error: `All providers rate limited or failed. Last: ${lastError}. Wait ~60s and try again.` },
-        { status: 429 }
-      );
+      // Codex P2 #3: do NOT return the failures array to the client. It
+      // leaks provider names, model IDs, and quota/account details. Log
+      // server-side, return only the picked status + generic error.
+      const { status, error } = pickStatusFromFailures(failures);
+      console.error("[commentary] chain exhausted:", JSON.stringify(failures));
+      return Response.json({ error }, { status });
     }
 
     const encoder = new TextEncoder();

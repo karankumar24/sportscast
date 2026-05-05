@@ -73,7 +73,14 @@ export function useCommentary(clientKey: string) {
 
           for (const event of parseSseParts(parts)) {
             if (event.type === "done") { isDone = true; break; }
-            if (event.type === "error") throw new Error(event.error);
+            if (event.type === "error") {
+              // Phase 1.5 P1 #3: a mid-stream provider death must not leave
+              // partial text on screen (the post-stream TTS effect would
+              // speak a half-sentence). Clear before throwing.
+              setCurrentText("");
+              fullText = ""; // also drop from history-append candidate below
+              throw new Error(event.error);
+            }
             if (event.type === "text") {
               if (!fullText) {
                 // First token — closes the timer started in handleStart.
@@ -86,6 +93,8 @@ export function useCommentary(clientKey: string) {
         }
 
         if (fullText) {
+          // Only append clean (non-errored) commentary. Erroring throws
+          // upward and skips this branch entirely.
           textHistoryRef.current = [...textHistoryRef.current, fullText].slice(-6);
         }
       } catch (err) {

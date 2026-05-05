@@ -41,6 +41,12 @@ export default function Home() {
   const commentateRef = useRef(commentate);
   const getFrameRef = useRef(getFrame);
   const prevStreamingRef = useRef(false);
+  // P1 #5: mountedRef + startAbort guard handleStart against unmount/stop
+  // racing the awaits inside it (startCapture, waitForFrame). Without these,
+  // a route change or End-Broadcast click during the 2s frame poll could
+  // schedule an interval against null capture refs.
+  const mountedRef = useRef(true);
+  const startAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => { commentateRef.current = commentate; }, [commentate]);
   useEffect(() => { getFrameRef.current = getFrame; }, [getFrame]);
@@ -71,14 +77,16 @@ export default function Home() {
       .finally(() => setKeyLoading(false));
   }, []);
 
-  // Speak when a commentary burst finishes streaming
+  // Speak when a commentary burst finishes streaming.
+  // P1 #3 gate: never speak when an error fired (currentText is also cleared
+  // in that case; this is belt-and-suspenders against future regressions).
   useEffect(() => {
     const wasStreaming = prevStreamingRef.current;
     prevStreamingRef.current = isStreaming;
-    if (wasStreaming && !isStreaming && currentText) {
+    if (wasStreaming && !isStreaming && currentText && !commentaryError) {
       speak(currentText);
     }
-  }, [isStreaming, currentText, speak]);
+  }, [isStreaming, currentText, commentaryError, speak]);
 
   useEffect(() => {
     setVoiceEnabled(voiceOn);
@@ -103,6 +111,9 @@ export default function Home() {
   }, []);
 
   const handleChangeKey = useCallback(() => {
+    // Codex P1 #7: also abort any in-flight handleStart so a pending picker
+    // grant doesn't leak a screen-share track after the user changes keys.
+    startAbortRef.current?.abort();
     if (intervalRef.current) clearInterval(intervalRef.current);
     intervalRef.current = null;
     stopCapture();
@@ -121,13 +132,32 @@ export default function Home() {
     isStartingRef.current = true;
     setIsStarting(true);
 
+    // Fresh abort signal scoped to THIS start attempt. Aborted by unmount,
+    // handleStop, or handleChangeKey.
+    startAbortRef.current?.abort();
+    const ac = new AbortController();
+    startAbortRef.current = ac;
+    const isCancelled = () => !mountedRef.current || ac.signal.aborted;
+
     try {
       console.time("[sportscast] capture-to-first-frame");
       const ok = await startCapture();
       if (!ok) return;
+      // Codex P1 #7: if unmount/stop fired DURING the picker, the user can
+      // still grant capture after the cleanup ran. The newly-acquired stream
+      // must be stopped or it keeps recording silently. stopCapture() is
+      // idempotent and tears down the tracks held in streamRef.
+      if (isCancelled()) {
+        stopCapture();
+        return;
+      }
 
       // Wait for the first decodable frame, then commentate immediately.
       const ready = await waitForFrame(2000);
+      if (isCancelled()) {
+        stopCapture();
+        return;
+      }
       console.timeEnd("[sportscast] capture-to-first-frame");
       if (ready) {
         const first = getFrameRef.current();
@@ -137,6 +167,10 @@ export default function Home() {
         }
       }
 
+      if (isCancelled()) {
+        stopCapture();
+        return;
+      }
       intervalRef.current = setInterval(() => {
         const f = getFrameRef.current();
         if (f) commentateRef.current(f);
@@ -148,6 +182,8 @@ export default function Home() {
   }, [startCapture, waitForFrame]);
 
   const handleStop = useCallback(() => {
+    // Cancel any in-flight handleStart (waitForFrame poll may still be running)
+    startAbortRef.current?.abort();
     if (intervalRef.current) clearInterval(intervalRef.current);
     intervalRef.current = null;
     stopCapture();
@@ -155,9 +191,13 @@ export default function Home() {
     reset();
   }, [stopCapture, stopVoice, reset]);
 
-  // Fix #5: full cleanup on unmount — stop tracks, abort fetches, cancel voice
+  // Fix #5: full cleanup on unmount — stop tracks, abort fetches, cancel voice.
+  // P1 #5: also flip mountedRef + abort handleStart so a pending waitForFrame
+  // doesn't try to setInterval on a unmounted component.
   useEffect(() => {
     return () => {
+      mountedRef.current = false;
+      startAbortRef.current?.abort();
       if (intervalRef.current) clearInterval(intervalRef.current);
       stopCapture();
       reset();

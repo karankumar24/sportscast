@@ -12,6 +12,35 @@ interface FrameOptions {
 const DEFAULT_MAX_DIM = 1024;
 const DEFAULT_QUALITY = 0.6;
 
+// Map DOMException names from getDisplayMedia to actionable user copy.
+// Returning `null` means "silent — don't show a toast" (used for the
+// expected user-cancelled-picker case).
+// Spec: https://w3c.github.io/mediacapture-screen-share/#dom-mediadevices-getdisplaymedia
+export function mapDisplayMediaError(err: unknown): string | null {
+  const name = err instanceof DOMException ? err.name : (err as Error)?.name;
+  switch (name) {
+    case "NotAllowedError":
+      return null;
+    case "NotFoundError":
+      return "No screen available to share. Open the window or tab you want to broadcast and try again.";
+    case "NotReadableError":
+      return "Screen unavailable. Another app may be capturing it; close it and retry.";
+    case "AbortError":
+      return "Screen share was cancelled. Click Go Live to try again.";
+    case "OverconstrainedError":
+      return "Browser couldn't capture this screen format. Try sharing a single window instead.";
+    case "NotSupportedError":
+    case "TypeError":
+      return "Screen sharing isn't supported in this browser. Use Chrome, Edge, or Firefox on desktop.";
+    case "SecurityError":
+      return "Screen share blocked by browser security. Make sure the page is loaded over HTTPS or localhost.";
+    default:
+      return err instanceof Error && err.message
+        ? `Screen capture failed: ${err.message}`
+        : "Screen capture failed.";
+  }
+}
+
 export function useScreenCapture() {
   const [isCapturing, setIsCapturing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -78,11 +107,8 @@ export function useScreenCapture() {
       return true;
     } catch (err) {
       acquiredStream?.getTracks().forEach((t) => t.stop());
-
-      if (err instanceof DOMException && err.name === "NotAllowedError") {
-        return false;
-      }
-      setError(err instanceof Error ? err.message : "Screen capture failed");
+      const mapped = mapDisplayMediaError(err);
+      if (mapped !== null) setError(mapped);
       return false;
     }
   }, []);
