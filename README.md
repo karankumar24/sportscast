@@ -14,7 +14,7 @@ Share your screen, and every few seconds you hear play-by-play on what you're do
 
 ## Run it
 
-Needs a key for one of the supported AI providers, such as Gemini, Groq or OpenRouter, in `.env.local`.
+Put a Gemini or OpenRouter key in `.env.local`, or paste an OpenRouter key into the app when it asks.
 
 ```bash
 npm install
