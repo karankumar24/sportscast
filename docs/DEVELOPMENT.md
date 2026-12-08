@@ -2,7 +2,7 @@
 
 ## Provider keys
 
-Copy `.env.example` to `.env.local`. Set at least one provider key. The server tries the providers in the order below and falls back to the next one when one is rate limited. All five are optional individually; if none is set, the app asks you to paste an OpenRouter key instead.
+Copy `.env.example` to `.env.local`. Set at least one provider key. The server tries the providers in the order below and moves to the next one when one fails (rate limit, auth error, outage). All five are optional individually; if none is set, the app asks you to paste an OpenRouter key instead.
 
 | Order | Variable | Provider | Model override (optional) |
 |---|---|---|---|
@@ -14,14 +14,17 @@ Copy `.env.example` to `.env.local`. Set at least one provider key. The server t
 
 Set `NEXT_PUBLIC_HAS_SERVER_KEY=true` when a server key is set, so the UI skips the key prompt (optional).
 
+Set `APP_URL` to your deployment's public URL to send it to OpenRouter as `HTTP-Referer` (optional; the header is left out when unset).
+
 ## Commands
 
 ```bash
 npm install
 npm run dev     # development server
-npm run build
+npm run typecheck
 npm run lint
 npm test        # vitest
+npm run build
 ```
 
-Project context and design notes are in `CLAUDE.md` and `AGENTS.md`.
+`CLAUDE.md` has a short map of the code for coding agents and contributors.

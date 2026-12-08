@@ -10,7 +10,7 @@ interface Props {
 export function CommentaryOverlay({ text, isStreaming }: Props) {
   return (
     <div className="relative w-full min-h-[120px] flex items-center">
-      {/* broadcast chyron bar */}
+      {/* Broadcast chyron bar */}
       <div className="absolute bottom-0 left-0 right-0 h-1 bg-red-600" />
 
       <AnimatePresence mode="wait">

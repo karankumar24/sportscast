@@ -20,7 +20,7 @@ export function ApiKeyInput({ onSave }: Props) {
         <div className="flex items-center gap-2 px-4 py-3 bg-zinc-900 border border-zinc-800 rounded-lg">
           <div className="w-2 h-2 rounded-full bg-green-500" />
           <span className="text-sm text-zinc-400">
-            OpenRouter key loaded from server
+            Using the server&apos;s AI key
           </span>
         </div>
         <Button

@@ -3,8 +3,9 @@
 import { useState, useRef, useCallback } from "react";
 import { resizeFrame } from "@/lib/frame";
 import { parseSseParts, splitBuffer } from "@/lib/sse";
+import { sanitizePlayerName } from "@/lib/player";
 
-export function useCommentary(clientKey: string) {
+export function useCommentary(clientKey: string, playerName: string) {
   const [isStreaming, setIsStreaming] = useState(false);
   const [currentText, setCurrentText] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -12,15 +13,15 @@ export function useCommentary(clientKey: string) {
   const textHistoryRef = useRef<string[]>([]);
   const abortRef = useRef<AbortController | null>(null);
   const isStreamingRef = useRef(false);
-  // Fix #7: monotonic ID prevents old finally() from clobbering a new request's state
+  // Monotonic request ID, so an old request's finally() can't clobber a newer one's state.
   const requestIdRef = useRef(0);
 
   const commentate = useCallback(
     async (frame: string) => {
       if (isStreamingRef.current) return;
 
-      // Fix #6: create AbortController BEFORE any async work so reset() can abort
-      // the resize phase too, not just the fetch
+      // Create the AbortController before any async work so reset() can abort
+      // the resize phase too, not just the fetch.
       const ac = new AbortController();
       abortRef.current = ac;
       const requestId = ++requestIdRef.current;
@@ -33,7 +34,7 @@ export function useCommentary(clientKey: string) {
       try {
         const resized = await resizeFrame(frame);
 
-        // Fix #6: bail if reset() was called during resize
+        // Bail if reset() was called during the resize.
         if (ac.signal.aborted) return;
 
         const response = await fetch("/api/commentary", {
@@ -43,6 +44,7 @@ export function useCommentary(clientKey: string) {
             frame: resized,
             textHistory: textHistoryRef.current,
             clientApiKey: clientKey || undefined,
+            playerName: sanitizePlayerName(playerName) ?? undefined,
           }),
           signal: ac.signal,
         });
@@ -74,9 +76,9 @@ export function useCommentary(clientKey: string) {
           for (const event of parseSseParts(parts)) {
             if (event.type === "done") { isDone = true; break; }
             if (event.type === "error") {
-              // Phase 1.5 P1 #3: a mid-stream provider death must not leave
-              // partial text on screen (the post-stream TTS effect would
-              // speak a half-sentence). Clear before throwing.
+              // A provider failing mid-stream must not leave partial text on
+              // screen, or the post-stream voice effect would speak a
+              // half-sentence. Clear before throwing.
               setCurrentText("");
               fullText = ""; // also drop from history-append candidate below
               throw new Error(event.error);
@@ -102,14 +104,14 @@ export function useCommentary(clientKey: string) {
           setError((err as Error).message ?? "Commentary failed");
         }
       } finally {
-        // Fix #7: only clear streaming state if we're still the current request
+        // Only clear streaming state if this is still the current request.
         if (requestIdRef.current === requestId) {
           isStreamingRef.current = false;
           setIsStreaming(false);
         }
       }
     },
-    [clientKey]
+    [clientKey, playerName]
   );
 
   const reset = useCallback(() => {

@@ -20,9 +20,9 @@ function getBestVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | nu
 
 export function useVoice() {
   const enabledRef = useRef(true);
-  // Fix #10: store voices in ref, updated via voiceschanged (async in most browsers)
+  // Voices load asynchronously in most browsers; keep them in a ref updated on voiceschanged.
   const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
-  // Fix #9: hold a ref to the current utterance so Chrome doesn't GC it mid-speech
+  // Hold the current utterance so Chrome doesn't garbage-collect it mid-speech.
   const uttRef = useRef<SpeechSynthesisUtterance | null>(null);
 
   useEffect(() => {

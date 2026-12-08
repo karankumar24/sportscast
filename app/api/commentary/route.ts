@@ -1,5 +1,6 @@
 import OpenAI from "openai";
-import { BROADCAST_SYSTEM_PROMPT, BROADCAST_USER_PROMPT } from "@/lib/prompts";
+import { buildBroadcastSystemPrompt, BROADCAST_USER_PROMPT } from "@/lib/prompts";
+import { sanitizePlayerName } from "@/lib/player";
 import {
   buildHistoryMessage,
   pickStatusFromFailures,
@@ -34,7 +35,7 @@ function validateFrame(frame: string): string | null {
 }
 
 // ─── Provider chain ──────────────────────────────────────────────────────────
-// Tried in order; skip to next on 429. Add NVIDIA_API_KEY to .env.local for
+// Tried in order; skip to the next on any error. Add NVIDIA_API_KEY to .env.local for
 // the most reliable free option (40 RPM, no card required, build.nvidia.com).
 interface Provider { baseURL: string; apiKey: string; model: string; name: string }
 
@@ -109,12 +110,21 @@ function buildProviderChain(clientApiKey?: string): Provider[] {
   return chain;
 }
 
+// OpenRouter attributes requests to the app by these headers. HTTP-Referer is
+// sent only when APP_URL is set, so a deployment never claims a site it doesn't own.
+function openRouterHeaders(): Record<string, string> {
+  const appUrl = process.env.APP_URL?.trim();
+  return appUrl
+    ? { "HTTP-Referer": appUrl, "X-Title": "Sportscast" }
+    : { "X-Title": "Sportscast" };
+}
+
 function buildClient(p: Provider): OpenAI {
   return new OpenAI({
     baseURL: p.baseURL,
     apiKey: p.apiKey,
     defaultHeaders: p.name === "openrouter" || p.name === "client-openrouter"
-      ? { "HTTP-Referer": "https://sportscast.app", "X-Title": "Sportscast" }
+      ? openRouterHeaders()
       : {},
   });
 }
@@ -130,10 +140,11 @@ export async function POST(req: Request) {
       return Response.json({ error: "Rate limited" }, { status: 429 });
     }
 
-    const { frame, textHistory, clientApiKey } = (await req.json()) as {
+    const { frame, textHistory, clientApiKey, playerName } = (await req.json()) as {
       frame: string;
       textHistory?: string[];
       clientApiKey?: string;
+      playerName?: unknown;
     };
 
     const frameErr = validateFrame(frame ?? "");
@@ -147,15 +158,15 @@ export async function POST(req: Request) {
       );
     }
 
-    // Trust-boundary fix: BROADCAST_SYSTEM_PROMPT stays clean. Prior commentary
-    // (untrusted — could echo on-screen attacker text) is injected as a
-    // user-role <history> message, NOT concatenated into the system prompt.
-    // The system prompt declares <screen> and <history> as untrusted DATA.
+    // The system prompt holds only the template and a validated player name.
+    // Prior commentary is untrusted (it can echo on-screen text), so it goes in
+    // a user-role <history> message, never into the system prompt, which
+    // declares <screen> and <history> as untrusted data.
     const messages: OpenAI.Chat.ChatCompletionMessageParam[] = [
-      { role: "system", content: BROADCAST_SYSTEM_PROMPT },
+      { role: "system", content: buildBroadcastSystemPrompt(sanitizePlayerName(playerName)) },
     ];
     // buildHistoryMessage tolerates non-array input (returns null) and
-    // sanitizes / size-caps internally. Codex P2 #5.
+    // sanitizes and size-caps internally.
     const historyMsg = buildHistoryMessage(textHistory);
     if (historyMsg) {
       messages.push(historyMsg);
@@ -169,8 +180,8 @@ export async function POST(req: Request) {
     });
 
     // Try each provider in chain; fall through on ANY error (rate limit,
-    // auth, bad model, network glitch). Track failures so we can map the
-    // final response code accurately (no more 429-everything).
+    // auth, bad model, network glitch). Track failures so the final response
+    // code reflects what actually went wrong instead of always 429.
     const providerAC = new AbortController();
     req.signal.addEventListener("abort", () => providerAC.abort(), { once: true });
 
@@ -200,9 +211,8 @@ export async function POST(req: Request) {
           continue;
         }
 
-        // Non-APIError (network failure, DNS, JSON parse, etc.) — was
-        // previously fatal-to-chain. Now logged and skipped so the chain
-        // stays resilient to one bad provider's domain going dark.
+        // Non-APIError (network failure, DNS, JSON parse, etc.): log it and
+        // move on, so one unreachable provider doesn't end the chain.
         const reason = (err as Error).message ?? String(err);
         console.error(`[commentary] ${provider.name} non-API error:`, reason);
         failures.push({ provider: provider.name, statusCode: "network", reason });
@@ -211,9 +221,9 @@ export async function POST(req: Request) {
     }
 
     if (!stream) {
-      // Codex P2 #3: do NOT return the failures array to the client. It
-      // leaks provider names, model IDs, and quota/account details. Log
-      // server-side, return only the picked status + generic error.
+      // Never return the failures array to the client: it holds provider
+      // names, model IDs and quota or account details. Log it server-side and
+      // return only the picked status and a generic error.
       const { status, error } = pickStatusFromFailures(failures);
       console.error("[commentary] chain exhausted:", JSON.stringify(failures));
       return Response.json({ error }, { status });
@@ -234,12 +244,12 @@ export async function POST(req: Request) {
         } catch (err) {
           if ((err as Error).name !== "AbortError") {
             const raw = err instanceof Error ? err.message : "Stream error";
-            // Tag mid-stream failures so the client can distinguish "never started"
-            // from "broke half-way through" instead of seeing partial junk.
+            // The upstream message stays in the server log; the client gets a
+            // generic line that only says whether any text arrived first.
+            console.error("[commentary] stream error:", producedAnyText ? "mid-stream" : "before text", raw);
             const msg = producedAnyText
-              ? `Provider failed mid-stream: ${raw}`
-              : raw;
-            console.error("[commentary] stream error:", msg);
+              ? "Commentary stream broke off. Trying again on the next frame."
+              : "Commentary stream failed. Trying again on the next frame.";
             controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: msg })}\n\n`));
           }
         } finally {
@@ -259,8 +269,7 @@ export async function POST(req: Request) {
       },
     });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : "Server error";
-    console.error("[commentary] unhandled:", msg);
-    return Response.json({ error: msg }, { status: 500 });
+    console.error("[commentary] unhandled:", err instanceof Error ? err.message : err);
+    return Response.json({ error: "Server error" }, { status: 500 });
   }
 }

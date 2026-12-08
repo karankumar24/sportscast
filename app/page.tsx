@@ -5,20 +5,23 @@ import { motion, AnimatePresence } from "framer-motion";
 import { ApiKeyInput } from "@/components/ApiKeyInput";
 import { CommentaryOverlay } from "@/components/CommentaryOverlay";
 import { ShareButton } from "@/components/ShareButton";
+import { PlayerNameInput } from "@/components/PlayerNameInput";
 import { Button } from "@/components/ui/button";
 import { useScreenCapture } from "@/hooks/useScreenCapture";
 import { useCommentary } from "@/hooks/useCommentary";
 import { useVoice } from "@/hooks/useVoice";
+import { PLAYER_NAME_STORAGE_KEY } from "@/lib/player";
 
 const FRAME_INTERVAL_MS = 12000;
 
 export default function Home() {
   const [clientKey, setClientKey] = useState<string>("");
-  // Fix #2: hasKey starts false, resolved from /api/config (server env source of truth)
+  const [playerName, setPlayerName] = useState("");
+  // hasKey starts false and is resolved from /api/config, so the server's env decides.
   const [hasKey, setHasKey] = useState(false);
   const [keyLoading, setKeyLoading] = useState(true);
   const [voiceOn, setVoiceOn] = useState(true);
-  // Fix #3: isStarting prevents double-click spawning multiple capture loops
+  // isStarting stops a double click from spawning two capture loops.
   const [isStarting, setIsStarting] = useState(false);
   const isStartingRef = useRef(false);
 
@@ -26,32 +29,38 @@ export default function Home() {
   useEffect(() => {
     const fmt = () =>
       new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    setDisplayTime(fmt());
-    const id = setInterval(() => setDisplayTime(fmt()), 60_000);
-    return () => clearInterval(id);
+    const tick = () => setDisplayTime(fmt());
+    // First tick is deferred, not run in the effect body, so the clock still
+    // renders only on the client and the effect doesn't set state synchronously.
+    const first = setTimeout(tick, 0);
+    const id = setInterval(tick, 60_000);
+    return () => {
+      clearTimeout(first);
+      clearInterval(id);
+    };
   }, []);
 
   const { isCapturing, error: captureError, startCapture, stopCapture, getFrame, waitForFrame } =
     useScreenCapture();
   const { commentate, currentText, isStreaming, error: commentaryError, reset } =
-    useCommentary(clientKey);
+    useCommentary(clientKey, playerName);
   const { speak, stop: stopVoice, setEnabled: setVoiceEnabled } = useVoice();
 
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const commentateRef = useRef(commentate);
   const getFrameRef = useRef(getFrame);
   const prevStreamingRef = useRef(false);
-  // P1 #5: mountedRef + startAbort guard handleStart against unmount/stop
-  // racing the awaits inside it (startCapture, waitForFrame). Without these,
-  // a route change or End-Broadcast click during the 2s frame poll could
-  // schedule an interval against null capture refs.
+  // mountedRef and startAbortRef guard handleStart against unmount or stop
+  // racing its awaits (startCapture, waitForFrame). Without them, leaving the
+  // page or clicking End Broadcast during the 2s frame poll could schedule an
+  // interval against null capture refs.
   const mountedRef = useRef(true);
   const startAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => { commentateRef.current = commentate; }, [commentate]);
   useEffect(() => { getFrameRef.current = getFrame; }, [getFrame]);
 
-  // Fix #2: derive hasKey from /api/config instead of manually-set NEXT_PUBLIC var
+  // The server reports whether it has a provider key; otherwise use a saved browser key.
   useEffect(() => {
     fetch("/api/config")
       .then((r) => r.json())
@@ -74,12 +83,15 @@ export default function Home() {
           setHasKey(true);
         }
       })
-      .finally(() => setKeyLoading(false));
+      .finally(() => {
+        setPlayerName(localStorage.getItem(PLAYER_NAME_STORAGE_KEY) ?? "");
+        setKeyLoading(false);
+      });
   }, []);
 
   // Speak when a commentary burst finishes streaming.
-  // P1 #3 gate: never speak when an error fired (currentText is also cleared
-  // in that case; this is belt-and-suspenders against future regressions).
+  // Never speak when an error fired. useCommentary also clears currentText on
+  // error; this check keeps a half-sentence from being spoken if that changes.
   useEffect(() => {
     const wasStreaming = prevStreamingRef.current;
     prevStreamingRef.current = isStreaming;
@@ -92,7 +104,8 @@ export default function Home() {
     setVoiceEnabled(voiceOn);
   }, [voiceOn, setVoiceEnabled]);
 
-  // Fix #4: native "Stop sharing" leaves interval alive — clear it when isCapturing → false
+  // The browser's own "Stop sharing" button bypasses handleStop, so clear the
+  // interval whenever isCapturing turns false.
   useEffect(() => {
     if (!isCapturing) {
       if (intervalRef.current) {
@@ -105,14 +118,21 @@ export default function Home() {
     }
   }, [isCapturing, stopVoice, reset]);
 
+  const handleNameChange = useCallback((name: string) => {
+    setPlayerName(name);
+    const trimmed = name.trim();
+    if (trimmed) localStorage.setItem(PLAYER_NAME_STORAGE_KEY, trimmed);
+    else localStorage.removeItem(PLAYER_NAME_STORAGE_KEY);
+  }, []);
+
   const handleKeySet = useCallback((key: string) => {
     setClientKey(key);
     setHasKey(true);
   }, []);
 
   const handleChangeKey = useCallback(() => {
-    // Codex P1 #7: also abort any in-flight handleStart so a pending picker
-    // grant doesn't leak a screen-share track after the user changes keys.
+    // Abort any in-flight handleStart so a pending picker grant doesn't leak
+    // a screen-share track after the user changes keys.
     startAbortRef.current?.abort();
     if (intervalRef.current) clearInterval(intervalRef.current);
     intervalRef.current = null;
@@ -143,7 +163,7 @@ export default function Home() {
       console.time("[sportscast] capture-to-first-frame");
       const ok = await startCapture();
       if (!ok) return;
-      // Codex P1 #7: if unmount/stop fired DURING the picker, the user can
+      // If unmount or stop fired while the picker was open, the user can
       // still grant capture after the cleanup ran. The newly-acquired stream
       // must be stopped or it keeps recording silently. stopCapture() is
       // idempotent and tears down the tracks held in streamRef.
@@ -179,7 +199,7 @@ export default function Home() {
       isStartingRef.current = false;
       setIsStarting(false);
     }
-  }, [startCapture, waitForFrame]);
+  }, [startCapture, stopCapture, waitForFrame]);
 
   const handleStop = useCallback(() => {
     // Cancel any in-flight handleStart (waitForFrame poll may still be running)
@@ -191,9 +211,9 @@ export default function Home() {
     reset();
   }, [stopCapture, stopVoice, reset]);
 
-  // Fix #5: full cleanup on unmount — stop tracks, abort fetches, cancel voice.
-  // P1 #5: also flip mountedRef + abort handleStart so a pending waitForFrame
-  // doesn't try to setInterval on a unmounted component.
+  // Full cleanup on unmount: stop tracks, abort fetches, cancel voice, and
+  // abort handleStart so a pending waitForFrame doesn't start an interval on
+  // an unmounted component.
   useEffect(() => {
     return () => {
       mountedRef.current = false;
@@ -292,7 +312,7 @@ export default function Home() {
                     <div className="bg-red-600 text-white text-xs font-black px-2 py-0.5 rounded">
                       LIVE
                     </div>
-                    <span className="text-zinc-600 text-xs font-mono">sportscast.app</span>
+                    <span className="text-zinc-600 text-xs font-mono">Sportscast</span>
                   </div>
                   <span className="text-zinc-700 text-xs font-mono">{displayTime ?? ""}</span>
                 </div>
@@ -345,6 +365,8 @@ export default function Home() {
                   disabled={!currentText || !isCapturing}
                 />
               </div>
+
+              <PlayerNameInput value={playerName} onChange={handleNameChange} />
             </motion.div>
           )}
         </AnimatePresence>

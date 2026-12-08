@@ -38,8 +38,8 @@ export interface ChainFailureResponse {
 }
 
 // Precedence: real 429 > auth (401/403) > bad request (400/422) > network/5xx default 502.
-// Codex round-2 P2: client-facing copy is GENERIC. Detailed provider names
-// and reasons stay in server logs (route.ts logs the full failures array).
+// Client-facing copy is generic. Provider names and reasons stay in the server
+// log (route.ts logs the full failures array).
 export function pickStatusFromFailures(failures: ProviderFailure[]): ChainFailureResponse {
   const has429 = failures.some((f) => f.statusCode === 429);
   if (has429) {
@@ -47,7 +47,7 @@ export function pickStatusFromFailures(failures: ProviderFailure[]): ChainFailur
   }
   const hasAuth = failures.some((f) => f.statusCode === 401 || f.statusCode === 403);
   if (hasAuth) {
-    return { status: 401, error: "Service auth misconfigured. Contact support." };
+    return { status: 401, error: "The AI provider rejected the API key. Check your key and try again." };
   }
   const hasBad = failures.some((f) => f.statusCode === 400 || f.statusCode === 422);
   if (hasBad) {
@@ -83,8 +83,8 @@ const MAX_HISTORY_ENTRY_CHARS = 500;
 
 // Strip ASCII control chars (preserve TAB, LF, CR). Implemented via a
 // codepoint scan rather than a regex literal so the source stays plain
-// UTF-8. A regex with literal NUL byte made git treat the file as binary
-// and hid future diffs. Caught by codex round 2.
+// UTF-8: a regex with a literal NUL byte makes git treat the file as binary
+// and hides its diffs.
 function stripControlChars(s: string): string {
   let out = "";
   for (let i = 0; i < s.length; i++) {

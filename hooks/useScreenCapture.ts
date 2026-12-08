@@ -48,7 +48,6 @@ export function useScreenCapture() {
   const streamRef = useRef<MediaStream | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const stopRef = useRef<() => void>(() => {});
 
   const stopCapture = useCallback(() => {
     streamRef.current?.getTracks().forEach((t) => t.stop());
@@ -59,8 +58,6 @@ export function useScreenCapture() {
     setIsCapturing(false);
   }, []);
 
-  stopRef.current = stopCapture;
-
   const startCapture = useCallback(async (): Promise<boolean> => {
     try {
       setError(null);
@@ -69,8 +66,7 @@ export function useScreenCapture() {
         video: true,
         audio: false,
       });
-      // Codex round-2 P1: assign streamRef IMMEDIATELY after grant, before
-      // any further awaits. Otherwise a stop/change/unmount fired during
+      // Assign streamRef right after the grant, before any further awaits. Otherwise a stop/change/unmount fired during
       // video.play() would have no stream to stop, leaving the granted
       // tracks recording until video.play() resolves or 10s timeout.
       streamRef.current = stream;
@@ -101,7 +97,7 @@ export function useScreenCapture() {
       canvas.height = 1;
       canvasRef.current = canvas;
 
-      stream.getVideoTracks()[0].onended = () => stopRef.current();
+      stream.getVideoTracks()[0].onended = () => stopCapture();
 
       setIsCapturing(true);
       return true;

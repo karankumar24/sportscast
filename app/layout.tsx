@@ -13,7 +13,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Sportscast — Your screen, live on air",
+  title: "Sportscast: your screen as a live sports broadcast",
   description:
     "AI commentates your screen like a world championship is on the line.",
 };
