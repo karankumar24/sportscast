@@ -345,13 +345,32 @@ describe("P1 #2 error code taxonomy: pickStatusFromFailures", () => {
   it("returns 401 when only auth failures present", () => {
     const r = pickStatusFromFailures([f(401), f(403)]);
     expect(r.status).toBe(401);
-    expect(r.error).toMatch(/auth invalid/i);
+    expect(r.error).toMatch(/auth/i);
   });
 
   it("returns 400 when only bad-request failures present", () => {
     const r = pickStatusFromFailures([f(400), f(422)]);
     expect(r.status).toBe(400);
-    expect(r.error).toMatch(/rejected request/i);
+    expect(r.error).toMatch(/rejected/i);
+  });
+
+  // Codex round-2 P2: client copy must NOT leak provider names or upstream
+  // reason text (server logs keep the full failures array).
+  it("does not leak provider name or reason in client error string", () => {
+    const r = pickStatusFromFailures([
+      { provider: "secret-internal-name", statusCode: 401, reason: "bearer token expired at 2026-05-05" },
+    ]);
+    expect(r.error).not.toContain("secret-internal-name");
+    expect(r.error).not.toContain("bearer token");
+    expect(r.error).not.toContain("2026-05-05");
+  });
+
+  it("400 path also does not leak reason text", () => {
+    const r = pickStatusFromFailures([
+      { provider: "groq", statusCode: 400, reason: "invalid model id quota_id_xyz" },
+    ]);
+    expect(r.error).not.toContain("groq");
+    expect(r.error).not.toContain("quota_id_xyz");
   });
 
   it("returns 502 default for network/5xx failures", () => {

@@ -62,8 +62,6 @@ export function useScreenCapture() {
   stopRef.current = stopCapture;
 
   const startCapture = useCallback(async (): Promise<boolean> => {
-    let acquiredStream: MediaStream | null = null;
-
     try {
       setError(null);
 
@@ -71,12 +69,17 @@ export function useScreenCapture() {
         video: true,
         audio: false,
       });
-      acquiredStream = stream;
+      // Codex round-2 P1: assign streamRef IMMEDIATELY after grant, before
+      // any further awaits. Otherwise a stop/change/unmount fired during
+      // video.play() would have no stream to stop, leaving the granted
+      // tracks recording until video.play() resolves or 10s timeout.
+      streamRef.current = stream;
 
       const video = document.createElement("video");
       video.srcObject = stream;
       video.muted = true;
       video.playsInline = true;
+      videoRef.current = video;
 
       await new Promise<void>((resolve, reject) => {
         const timeout = setTimeout(
@@ -96,9 +99,6 @@ export function useScreenCapture() {
       // Sized lazily on first getFrame() call so we don't pre-allocate full-res memory.
       canvas.width = 1;
       canvas.height = 1;
-
-      streamRef.current = stream;
-      videoRef.current = video;
       canvasRef.current = canvas;
 
       stream.getVideoTracks()[0].onended = () => stopRef.current();
@@ -106,12 +106,14 @@ export function useScreenCapture() {
       setIsCapturing(true);
       return true;
     } catch (err) {
-      acquiredStream?.getTracks().forEach((t) => t.stop());
+      // Tear down whatever was assigned. stopCapture is idempotent — safe
+      // to call even if streamRef wasn't set (early grant failure).
+      stopCapture();
       const mapped = mapDisplayMediaError(err);
       if (mapped !== null) setError(mapped);
       return false;
     }
-  }, []);
+  }, [stopCapture]);
 
   /**
    * Capture one frame as a JPEG data URI, resized to fit within maxDim
