@@ -6,6 +6,9 @@
 
 **Sportscast turns whatever you're doing on screen into a live sports broadcast.**
 
+<a href="https://github.com/karankumar24/sportscast/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/karankumar24/sportscast/ci.yml?branch=main&style=flat-square&label=ci" alt="ci"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT license"></a>
+
 </div>
 
 ---
@@ -14,7 +17,7 @@ Share your screen, and every few seconds you hear play-by-play on what you're do
 
 ## Run it
 
-Copy `.env.example` to `.env.local` and set at least one provider key, such as `GROQ_API_KEY`. With none set, the app asks you to paste an OpenRouter key.
+Needs Node 22. Copy `.env.example` to `.env.local` and set at least one provider key, such as `GROQ_API_KEY`. With none set, the app asks you to paste an OpenRouter key.
 
 ```bash
 npm install
